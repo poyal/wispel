@@ -2,6 +2,8 @@
 
 갤럭시의 **업데이트 확인**과 Windows의 `Update-Wispel.ps1 -CheckOnly`는 [최신 정식 릴리스](https://github.com/poyal/wispel/releases/latest)를 조회합니다. 최초 설치에는 릴리스에 첨부된 APK를 사용합니다. 등록한 갤럭시에서는 **기기 설정 → 업데이트 → 업데이트 확인**을 열고 새 버전이 보이면 APK 다운로드와 시스템 설치 승인을 진행합니다.
 
+최근 실기기 결과와 자산 해시는 [1.2.1 배포 기록](releases/v1.2.1/README.md)에 있습니다.
+
 ## 배포 파일 준비
 
 1. Android의 `versionName`과 Windows 프로젝트의 `Version`을 릴리스 버전으로 맞춥니다. Android의 `versionCode`는 직전 배포보다 높입니다. APK의 앱 ID는 `app.wispel.phone`이며 첫 배포 때 사용한 서명 키를 계속 사용합니다. 공개 인증서 지문은 [release-certificate.sha256](../android-phone/release-certificate.sha256)에 있습니다.
