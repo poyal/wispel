@@ -23,13 +23,13 @@ class PhoneTest {
                 "kind" to "sms",
                 "occurredAt" to System.currentTimeMillis(),
             )
-        assertTrue(db.remember(owner, e, true, true))
+        assertTrue(db.remember(owner, e, true, "posted").first)
         db.done(owner, e)
-        assertFalse(db.remember(owner, e, true, true))
+        assertFalse(db.remember(owner, e, true, "posted").first)
         assertEquals(1, db.tiles(owner).single().count)
         db.clearHistory(owner)
         assertTrue(db.tiles(owner).isEmpty())
-        assertFalse(db.remember(owner, e, true, true))
+        assertFalse(db.remember(owner, e, true, "posted").first)
     }
 
     @Test
@@ -57,14 +57,14 @@ class PhoneTest {
             )
         for (source in listOf("A", "B")) {
             val e = event(source)
-            assertTrue(db.remember(owner, e, true, true))
+            assertTrue(db.remember(owner, e, true, "posted").first)
             db.done(owner, e)
         }
         assertEquals(setOf("A", "B"), db.tiles(owner).map { it.source }.toSet())
         val hidden = event("C")
-        assertFalse(db.remember(owner, hidden, false, false))
+        assertFalse(db.remember(owner, hidden, false, "permission").first)
         db.done(owner, hidden)
         assertEquals(2, db.tiles(owner).size)
-        assertFalse(db.remember(owner, hidden, true, true))
+        assertEquals(false to "permission", db.remember(owner, hidden, true, "posted"))
     }
 }

@@ -1,5 +1,9 @@
 .wispel-tools/
 artifacts/
+.signing/
+.signing-*/
+*.p12
+*.jks
 **/bin/
 **/obj/
 **/.gradle/

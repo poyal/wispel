@@ -36,6 +36,67 @@ public sealed class StoreTests : IDisposable
     }
 
     [Fact]
+    public void CheckIsScopedAndFirstReceiverOutcomeIsRetained()
+    {
+        var sender = Pair("send", "ios");
+        var other = Pair("send");
+        var receiver = Pair("receive");
+        var probe = db.StartCheck(sender);
+        var local = db.StartCheck(receiver);
+        Assert.Equal(2, db.Pending(receiver.Id).Count(x => x.Route == "probe"));
+        db.Ack(receiver.Id, sender.Id, probe, "quiet");
+        db.Ack(receiver.Id, sender.Id, probe, "posted");
+        var own = JsonSerializer.Serialize(db.Checks(sender));
+        Assert.Contains(probe, own);
+        Assert.DoesNotContain(local, own);
+        Assert.Contains("quiet", own);
+        Assert.DoesNotContain("posted", own);
+        Assert.DoesNotContain(sender.Name, JsonSerializer.Serialize(db.Checks(other)));
+        Assert.DoesNotContain(probe, JsonSerializer.Serialize(db.Checks(other)));
+        Assert.Contains(local, JsonSerializer.Serialize(db.Checks(receiver)));
+    }
+
+    [Fact]
+    public void RouteIsStableAcrossRetriesAndDefaultsForOlderSenders()
+    {
+        var sender = Pair("send", "ios");
+        var receiver = Pair("receive");
+        var n = Event(sender);
+        db.Accept(sender, n);
+        Assert.Equal("automation", Assert.Single(db.Pending(receiver.Id)).Route);
+        Assert.Equal("duplicate", db.Accept(sender, n with { Route = "automation" }));
+        Assert.Throws<ApiError>(() => db.Accept(sender, n with { Route = "mirror" }));
+        Assert.Throws<ApiError>(() => db.Accept(sender, Event(sender) with { Route = "probe" }));
+        Assert.Throws<ApiError>(() => db.Ack(receiver.Id, sender.Id, n.EventId, "untrusted text"));
+    }
+
+    [Fact]
+    public void OldQueueGetsDefaultRouteWithoutLosingExistingReceiptOrRetryIdentity()
+    {
+        var sender = Pair("send", "ios");
+        var receiver = Pair("receive");
+        var queued = Event(sender);
+        var acked = Event(sender);
+        db.Accept(sender, queued);
+        db.Accept(sender, acked);
+        db.Ack(receiver.Id, sender.Id, acked.EventId);
+        var path = Path.Combine(dir, "data.db");
+        using (var legacy = new Microsoft.Data.Sqlite.SqliteConnection(DatabaseEncryption.ConnectionString(path)))
+        {
+            legacy.Open();
+            using var command = legacy.CreateCommand();
+            command.CommandText = "ALTER TABLE events DROP COLUMN route; ALTER TABLE events DROP COLUMN outcome; ALTER TABLE events DROP COLUMN box; ALTER TABLE events DROP COLUMN receipt; PRAGMA user_version=1;";
+            command.ExecuteNonQuery();
+        }
+        var upgraded = new Store(path, clock);
+        Assert.Equal(sender, upgraded.Devices().Single(d => d.Id == sender.Id));
+        Assert.Equal("automation", Assert.Single(upgraded.Pending(receiver.Id)).Route);
+        Assert.Equal("duplicate", upgraded.Accept(sender, queued));
+        Assert.Equal("duplicate", upgraded.Accept(sender, acked));
+        Assert.Contains(acked.EventId, JsonSerializer.Serialize(upgraded.Checks(receiver)));
+    }
+
+    [Fact]
     public void ConcurrentCodeIsUsedOnce()
     {
         var code = db.Issue("send");

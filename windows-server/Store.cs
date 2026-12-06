@@ -7,15 +7,21 @@ namespace Wispel;
 
 public record Device(string Id, string Name, string Platform, string Role);
 
-public record Notice(string EventId, string SourceId, string Kind, long OccurredAt);
+public record Notice(string EventId, string SourceId, string Kind, long OccurredAt, string? Route = null);
 
 public record Envelope(
     string EventId,
     string SourceId,
     string SourceName,
     string Kind,
-    long OccurredAt
-);
+    long OccurredAt,
+    string? Route = null
+)
+{
+    public Envelope() : this("", "", "", "", 0) {}
+    public string? Box { get; init; }
+    public string? Target { get; init; }
+}
 
 public record PairRequest(string Code, string Platform, string Name);
 
@@ -26,7 +32,7 @@ public sealed class ApiError(int status, string code) : Exception(code)
     public int Status => status;
 }
 
-public sealed class Store
+public sealed partial class Store
 {
     public static readonly string[] Kinds = ["call", "missedCall", "sms", "slack", "mail", "kakao"];
     public const long Day = 86_400_000;
@@ -37,11 +43,7 @@ public sealed class Store
     public Store(string path, TimeProvider? clock = null)
     {
         this.clock = clock ?? TimeProvider.System;
-        connection = new SqliteConnectionStringBuilder
-        {
-            DataSource = path,
-            DefaultTimeout = 10,
-        }.ToString();
+        connection = DatabaseEncryption.ConnectionString(path);
         using var db = Open();
         db.Execute(
             """
@@ -61,6 +63,20 @@ public sealed class Store
                 transaction: migration
             );
         }
+        if (db.ExecuteScalar<long>("PRAGMA user_version", transaction: migration) < 2)
+            db.Execute("""
+                ALTER TABLE events ADD COLUMN route TEXT;
+                ALTER TABLE events ADD COLUMN outcome TEXT;
+                UPDATE events SET route=CASE (SELECT platform FROM devices WHERE id=sourceId)
+                    WHEN 'android' THEN 'mirror' WHEN 'ios' THEN 'automation' END;
+                PRAGMA user_version=2;
+                """, transaction: migration);
+        if (db.ExecuteScalar<long>("PRAGMA user_version", transaction: migration) < 3)
+            db.Execute("""
+                ALTER TABLE events ADD COLUMN box TEXT;
+                ALTER TABLE events ADD COLUMN receipt TEXT;
+                PRAGMA user_version=3;
+                """, transaction: migration);
         migration.Commit();
     }
 
@@ -236,12 +252,24 @@ public sealed class Store
             .ToArray();
     }
 
-    public string Accept(Device sender, Notice n) =>
+    public string Accept(Device sender, Notice n) => Enqueue(sender, n, false);
+
+    public string StartCheck(Device device, long? occurredAt = null)
+    {
+        var n = new Notice(Guid.NewGuid().ToString(), device.Id, "kakao", occurredAt ?? Now, "probe");
+        Enqueue(device, n, true);
+        return n.EventId;
+    }
+
+    private string Enqueue(Device sender, Notice n, bool probe) =>
         Write(
             (db, tx) =>
             {
-                if (sender.Role != "send" || n.SourceId != sender.Id || !Active(db, tx, sender.Id))
+                if ((!probe && sender.Role != "send") || n.SourceId != sender.Id || !Active(db, tx, sender.Id))
                     throw new ApiError(403, "wrong_sender");
+                n = n with { Route = n.Route ?? (sender.Platform == "ios" ? "automation" : "mirror") };
+                if (!probe && n.Route is not ("automation" or "mirror"))
+                    throw new ApiError(400, "invalid_route");
                 if (
                     !Guid.TryParseExact(n.EventId, "D", out _)
                     || !Kinds.Contains(n.Kind)
@@ -250,7 +278,7 @@ public sealed class Store
                 )
                     throw new ApiError(400, "invalid_event");
                 var prev = db.QuerySingleOrDefault<Notice>(
-                    "SELECT eventId,sourceId,kind,occurredAt FROM events WHERE sourceId=@SourceId AND eventId=@EventId",
+                    "SELECT eventId,sourceId,kind,occurredAt,route FROM events WHERE sourceId=@SourceId AND eventId=@EventId",
                     n,
                     tx
                 );
@@ -262,13 +290,14 @@ public sealed class Store
                 ) ?? throw new ApiError(503, "no_receiver");
                 var status = n.OccurredAt <= Now - Day ? "expired" : "queued";
                 db.Execute(
-                    "INSERT INTO events(sourceId,eventId,kind,occurredAt,created,target,status) VALUES(@SourceId,@EventId,@Kind,@OccurredAt,@created,@target,@status)",
+                    "INSERT INTO events(sourceId,eventId,kind,occurredAt,route,created,target,status) VALUES(@SourceId,@EventId,@Kind,@OccurredAt,@Route,@created,@target,@status)",
                     new
                     {
                         n.SourceId,
                         n.EventId,
                         n.Kind,
                         n.OccurredAt,
+                        n.Route,
                         created = Now,
                         target,
                         status,
@@ -296,7 +325,7 @@ public sealed class Store
         using var db = Open();
         return db.Query<Envelope>(
                 """
-                SELECT e.eventId,e.sourceId,s.name AS sourceName,e.kind,e.occurredAt FROM events e
+                SELECT e.eventId,e.sourceId,s.name AS sourceName,e.kind,e.occurredAt,e.route,e.box,e.target FROM events e
                 JOIN devices s ON s.id=e.sourceId AND s.active=1 JOIN devices t ON t.id=e.target AND t.active=1
                 WHERE e.target=@id AND e.status IN ('queued','sent') AND e.occurredAt>@cut AND e.nextTry<=@now
                 ORDER BY e.created,e.rowid LIMIT 64
@@ -329,19 +358,25 @@ public sealed class Store
         );
     }
 
-    public void Ack(string id, string sourceId, string eventId) =>
+    public void Ack(string id, string sourceId, string eventId, string? outcome = null, string? receipt = null) =>
         Write(
             (db, tx) =>
             {
                 if (!Active(db, tx, id))
                     throw new ApiError(401, "unauthorized");
+                if (outcome is not (null or "posted" or "pause" or "kind" or "source" or "quiet" or "route" or "permission" or "channel" or "expired" or "unknown"))
+                    throw new ApiError(400, "invalid_outcome");
+                if (receipt != null && (outcome != null || !ValidBox(receipt)))
+                    throw new ApiError(400, "invalid_receipt");
                 var changed = db.Execute(
-                    "UPDATE events SET status='ack',error=NULL,ackAt=COALESCE(ackAt,@now) WHERE target=@id AND eventId=@eventId AND sourceId=@sourceId AND status IN ('queued','sent','apns','ack')",
+                    "UPDATE events SET status='ack',error=NULL,outcome=COALESCE(outcome,@outcome),receipt=COALESCE(receipt,@receipt),ackAt=COALESCE(ackAt,@now) WHERE target=@id AND eventId=@eventId AND sourceId=@sourceId AND ((box IS NULL AND @receipt IS NULL) OR (box IS NOT NULL AND @receipt IS NOT NULL)) AND status IN ('queued','sent','apns','ack')",
                     new
                     {
                         id,
                         eventId,
                         sourceId,
+                        outcome,
+                        receipt,
                         now = Now,
                     },
                     tx
@@ -405,6 +440,20 @@ public sealed class Store
                 old = Now - 7 * Day,
             }
         );
+    }
+
+    public object Checks(Device device)
+    {
+        using var db = Open();
+        var rows = db.Query("""
+            SELECT eventId,sourceId,target,box,receipt,kind,route,occurredAt,created,ackAt,status,outcome FROM events
+            WHERE (target=@id OR sourceId=@id) AND created>@cut
+            ORDER BY created DESC,rowid DESC LIMIT 20
+            """, new { id = device.Id, cut = Now - 7 * Day });
+        return new {
+            serverVersion = typeof(Store).Assembly.GetName().Version!.ToString(3),
+            events = rows.Select(x => (IDictionary<string, object>)x)
+        };
     }
 
     public object Stats()

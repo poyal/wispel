@@ -6,6 +6,9 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import app.wispel.phone.update.PhoneUpdates
+import app.wispel.phone.update.UpdateScreen
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -51,9 +54,7 @@ class Home : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        val r = Relay(this)
-        if (r.role == "receive" && r.prefs.getBoolean("enabled", false))
-            startForegroundService(Intent(this, Reception::class.java))
+        resumeReceiving(this)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -80,6 +81,25 @@ class Home : ComponentActivity() {
 
     @Composable
     private fun Screen() {
+        val updates = remember { PhoneUpdates.get(this) }
+        val updateState by updates.state.collectAsState()
+        var showUpdates by rememberSaveable { mutableStateOf(false) }
+        LaunchedEffect(updates) { updates.startSession() }
+        if (showUpdates) {
+            androidx.activity.compose.BackHandler { showUpdates = false }
+            Column(Modifier.fillMaxSize().systemBarsPadding().verticalScroll(rememberScrollState()).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                TextButton({ showUpdates = false }) { Text("‹ 돌아가기") }
+                Text("업데이트", style = MaterialTheme.typography.headlineMedium)
+                UpdateScreen(updates)
+            }
+        }
+        if (updateState.prompt && !showUpdates) AlertDialog(
+            onDismissRequest = updates::dismissPrompt,
+            title = { Text("위스펠 ${updateState.release?.version} 업데이트") },
+            confirmButton = { TextButton({ updates.dismissPrompt(); showUpdates = true }) { Text("업데이트 보기") } },
+            dismissButton = { TextButton(updates::dismissPrompt) { Text("나중에") } }
+        )
         val relay = remember { Relay(this) }
         val prefs = relay.prefs
         val events = remember { Events.get(this) }
@@ -143,10 +163,10 @@ class Home : ComponentActivity() {
         }
         val version = revision
         val enrolled = relay.id.isNotEmpty() && !(invite.isNotEmpty() && incoming.isNotEmpty())
-        androidx.activity.compose.BackHandler(settings) {
+        androidx.activity.compose.BackHandler(settings && !showUpdates) {
             if (section.isNotEmpty()) section = "" else settings = false
         }
-        Column(Modifier.fillMaxSize().background(canvas).systemBarsPadding()) {
+        if (!showUpdates) Column(Modifier.fillMaxSize().background(canvas).systemBarsPadding()) {
             val scroll = rememberScrollState()
             LaunchedEffect(settings, section) { scroll.scrollTo(0) }
             Column(
@@ -177,6 +197,7 @@ class Home : ComponentActivity() {
                 }
                 if (relay.id.isEmpty() || (invite.isNotEmpty() && incoming.isNotEmpty())) {
                     Text("기기 등록", style = MaterialTheme.typography.headlineMedium)
+                    TextButton({ showUpdates = true }) { Text("업데이트") }
                     OutlinedTextField(name, { name = it }, label = { Text("이 폰 이름") })
                     OutlinedTextField(invite, { invite = it }, label = { Text("등록 QR 주소") })
                     Button({ scan.launch(ScanOptions().setPrompt("Windows에 표시한 등록 QR을 스캔하세요")) }) {
@@ -303,8 +324,9 @@ class Home : ComponentActivity() {
                         }
                         val pages =
                             if (relay.role == "receive")
-                                listOf("기기 관리", "받을 알림", "소리와 진동", "워치에 표시", "잠시 쉬기", "기록 보관")
-                            else listOf("기기 관리", "보낼 알림")
+                                listOf("전달 점검", "조용한 시간", "중복 경로 점검", "기기 관리", "받을 알림", "소리와 진동", "워치에 표시", "잠시 쉬기", "기록 보관")
+                            else listOf("전달 점검", "기기 관리", "보낼 알림")
+                        TextButton({ showUpdates = true }, modifier = Modifier.fillMaxWidth()) { Text("업데이트") }
                         pages.forEach { page ->
                             TextButton(
                                 onClick = { section = page },
@@ -317,6 +339,12 @@ class Home : ComponentActivity() {
                         }
                     } else {
                         TextButton({ section = "" }) { Text("‹ 설정") }
+                        val peers = devices.filter { it.first != relay.id }
+                        when (section) {
+                            "전달 점검" -> DeliveryCheckScreen(relay, revision)
+                            "조용한 시간" -> QuietSettings(prefs, peers, revision)
+                            "중복 경로 점검" -> RouteSettings(prefs, peers, revision)
+                        }
                         if (section == "기기 관리") {
                             if (relay.role == "receive") {
                                 TextButton({
@@ -335,6 +363,8 @@ class Home : ComponentActivity() {
                                             json(
                                                 "sourceId" to "local-test",
                                                 "sourceName" to "이 폰 · 표시 시험",
+                                                "previewTitle" to "미리보기 예시",
+                                                "previewBody" to "회의가 오후 3시로 바뀌었습니다.",
                                                 "kind" to "kakao",
                                                 "occurredAt" to System.currentTimeMillis(),
                                             ),
@@ -347,6 +377,7 @@ class Home : ComponentActivity() {
                                     Text("본폰 표시 시험")
                                 }
                             }
+                            PairKeyScreen(relay, devices)
                             OutlinedTextField(name, { name = it }, label = { Text("기기 이름") })
                             Button({
                                 task {
@@ -597,7 +628,7 @@ private fun EventTile(t: Tile, modifier: Modifier, onClick: () -> Unit) {
 }
 
 @Composable
-private fun Toggle(label: String, value: Boolean, change: (Boolean) -> Unit) {
+internal fun Toggle(label: String, value: Boolean, change: (Boolean) -> Unit) {
     Row(
         Modifier.fillMaxWidth()
             .toggleable(value = value, role = Role.Switch, onValueChange = change)

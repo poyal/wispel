@@ -79,7 +79,7 @@ public class LocalControl(Settings cfg, Store store) : BackgroundService
     {
         var d = store.Devices().SingleOrDefault(x => x.Id == source)
             ?? throw new ApiError(404, "unknown_device");
-        return store.Accept(d, new Notice(Guid.NewGuid().ToString(), d.Id, "kakao", store.Now));
+        return store.StartCheck(d);
     }
 
     static async Task<string> Request(Settings cfg, string line)

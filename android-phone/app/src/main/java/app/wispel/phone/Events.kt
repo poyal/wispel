@@ -15,7 +15,7 @@ data class Tile(
 )
 
 class Events private constructor(context: Context) :
-    SQLiteOpenHelper(context, "events.db", null, 1) {
+    SQLiteOpenHelper(context, "events.db", null, 4) {
     companion object {
         @Volatile private var instance: Events? = null
 
@@ -28,22 +28,26 @@ class Events private constructor(context: Context) :
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
-            "CREATE TABLE inbound(owner TEXT,source TEXT,eid TEXT,name TEXT,kind TEXT,at INTEGER,seen INTEGER,history INTEGER,done INTEGER,PRIMARY KEY(owner,source,eid))"
+            "CREATE TABLE inbound(owner TEXT,source TEXT,eid TEXT,name TEXT,kind TEXT,at INTEGER,seen INTEGER,history INTEGER,done INTEGER,outcome TEXT,PRIMARY KEY(owner,source,eid))"
         )
         db.execSQL(
-            "CREATE TABLE outbound(owner TEXT,eid TEXT,kind TEXT,at INTEGER,PRIMARY KEY(owner,eid))"
+            "CREATE TABLE outbound(owner TEXT,eid TEXT,kind TEXT,at INTEGER,wire TEXT,preview TEXT,PRIMARY KEY(owner,eid))"
         )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) {
+        if (old < 2) db.execSQL("ALTER TABLE inbound ADD COLUMN outcome TEXT")
+        if (old < 3) db.execSQL("ALTER TABLE outbound ADD COLUMN wire TEXT")
+        if (old < 4) db.execSQL("ALTER TABLE outbound ADD COLUMN preview TEXT")
+    }
 
-    fun remember(owner: String, n: JSONObject, history: Boolean, show: Boolean): Boolean {
+    fun remember(owner: String, n: JSONObject, history: Boolean, outcome: String): Pair<Boolean, String> {
         val db = writableDatabase
         val now = System.currentTimeMillis()
         val key = arrayOf(owner, n.getString("sourceId"), n.getString("eventId"))
         db.execSQL("DELETE FROM inbound WHERE seen<=?", arrayOf(now - 7 * Rules.DAY))
         db.execSQL(
-            "INSERT OR IGNORE INTO inbound VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT OR IGNORE INTO inbound(owner,source,eid,name,kind,at,seen,history,done,outcome) VALUES(?,?,?,?,?,?,?,?,?,?)",
             arrayOf(
                 key[0],
                 key[1],
@@ -53,11 +57,11 @@ class Events private constructor(context: Context) :
                 n.getLong("occurredAt"),
                 now,
                 if (history) 1 else 0,
-                if (show) 0 else 1,
+                if (outcome == "posted") 0 else 1, outcome,
             ),
         )
-        return db.rawQuery("SELECT done FROM inbound WHERE owner=? AND source=? AND eid=?", key)
-            .use { it.moveToFirst() && it.getInt(0) == 0 }
+        return db.rawQuery("SELECT done,outcome FROM inbound WHERE owner=? AND source=? AND eid=?", key)
+            .use { check(it.moveToFirst()); (it.getInt(0) == 0) to (it.getString(1) ?: "unknown") }
     }
 
     fun done(owner: String, n: JSONObject) {
@@ -73,6 +77,12 @@ class Events private constructor(context: Context) :
             arrayOf(owner),
         )
     }
+
+    fun postedCount(owner: String, source: String, kind: String): Int =
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM inbound WHERE owner=? AND source=? AND kind=? AND history=1 AND outcome='posted' AND seen>?",
+            arrayOf(owner, source, kind, (System.currentTimeMillis() - 7 * Rules.DAY).toString()),
+        ).use { it.moveToFirst(); it.getInt(0).coerceAtLeast(1) }
 
     fun tiles(owner: String): List<Tile> {
         val since = (System.currentTimeMillis() - 7 * Rules.DAY).toString()
@@ -101,14 +111,15 @@ class Events private constructor(context: Context) :
         kind: String,
         at: Long = System.currentTimeMillis(),
         eid: String = UUID.randomUUID().toString(),
+        protectedPreview: String? = null,
     ) {
         writableDatabase.execSQL(
-            "INSERT OR IGNORE INTO outbound VALUES(?,?,?,?)",
-            arrayOf<Any>(owner, eid, kind, at),
+            "INSERT OR IGNORE INTO outbound(owner,eid,kind,at,preview) VALUES(?,?,?,?,?)",
+            arrayOf<Any?>(owner, eid, kind, at, protectedPreview),
         )
     }
 
-    fun flush(relay: Relay) {
+    @Synchronized fun flush(relay: Relay) {
         val owner = relay.id
         if (owner.isEmpty() || relay.role != "send") return
         val db = writableDatabase
@@ -116,20 +127,20 @@ class Events private constructor(context: Context) :
             "DELETE FROM outbound WHERE at<=?",
             arrayOf(System.currentTimeMillis() - Rules.DAY),
         )
-        db.rawQuery("SELECT eid,kind,at FROM outbound WHERE owner=? ORDER BY at", arrayOf(owner))
+        db.rawQuery("SELECT eid,kind,at,wire,preview FROM outbound WHERE owner=? ORDER BY at", arrayOf(owner))
             .use {
                 while (it.moveToNext()) {
                     val eid = it.getString(0)
-                    relay.api(
-                        "/v1/events",
-                        "POST",
-                        json(
-                            "eventId" to eid,
-                            "sourceId" to owner,
-                            "kind" to it.getString(1),
-                            "occurredAt" to it.getLong(2),
-                        ),
-                    )
+                    val wire = if (it.isNull(3)) {
+                        val preview = it.getString(4)?.let { wrapped ->
+                            val fields = JSONObject(relay.unwrap(wrapped))
+                            NoticePreview(fields.optString("previewTitle"), fields.optString("previewBody"))
+                        }
+                        val sealed = SealedDelivery(relay).event(eid,it.getLong(2),it.getString(1),"mirror",preview)
+                        db.execSQL("UPDATE outbound SET wire=?,preview=NULL WHERE owner=? AND eid=?",arrayOf(sealed.toString(),owner,eid))
+                        sealed
+                    } else JSONObject(it.getString(3))
+                    relay.api("/v2/events","POST",wire)
                     db.delete("outbound", "owner=? AND eid=?", arrayOf(owner, eid))
                 }
             }

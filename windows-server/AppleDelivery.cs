@@ -62,16 +62,27 @@ public sealed class AppleDelivery(Store store, HttpClient http, AppleSettings pr
         return jwt;
     }
 
-    public static object Payload(Envelope n) =>
-        new
+    public static object Payload(Envelope n)
+    {
+        if (n.Box != null)
+            return new {
+                aps = new Dictionary<string,object> {
+                    ["alert"] = new { title = "위스펠", body = "암호화된 알림이 도착했습니다." },
+                    ["thread-id"] = n.SourceId,
+                    ["mutable-content"] = 1
+                },
+                wispel = new SealedNotice(n.SourceId,n.Target!,n.EventId,n.OccurredAt,n.Box)
+            };
+        return new
         {
             aps = new Dictionary<string, object>
             {
-                ["alert"] = new { title = Labels[n.Kind], body = n.SourceName },
+                ["alert"] = new { title = n.Route == "probe" ? "위스펠 연결 점검" : Labels[n.Kind], body = n.SourceName },
                 ["thread-id"] = n.SourceId + "." + n.Kind,
             },
             wispel = n,
         };
+    }
 
     static readonly Dictionary<string, string> Labels = new()
     {

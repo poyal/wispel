@@ -82,14 +82,14 @@ class Relay(private val context: Context) {
 
     private fun b64(b: ByteArray) = Base64.encodeToString(b, Base64.NO_WRAP)
 
-    private fun storeToken(token: String): String {
+    internal fun wrap(token: String): String {
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(Cipher.ENCRYPT_MODE, secretKey)
         return b64(c.iv) + "." + b64(c.doFinal(token.toByteArray()))
     }
 
-    private fun token(): String {
-        val pieces = prefs.getString("credential", null)!!.split(".")
+    internal fun unwrap(value: String): String {
+        val pieces = value.split(".")
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, Base64.decode(pieces[0], 0)))
         return String(c.doFinal(Base64.decode(pieces[1], 0)))
@@ -170,7 +170,7 @@ class Relay(private val context: Context) {
                     .putLong("pairedAt", System.currentTimeMillis())
                     .putString("role", inv.role)
                     .putString("name", name)
-                    .putString("credential", storeToken(r.getString("token")))
+                    .putString("credential", wrap(r.getString("token")))
                     .commit()
             ) {
                 "기기 등록 정보를 저장할 수 없습니다."
@@ -182,7 +182,7 @@ class Relay(private val context: Context) {
     fun request(path: String) =
         Request.Builder()
             .url(prefs.getString("url", "") + path)
-            .header("Authorization", "Bearer " + token())
+            .header("Authorization", "Bearer " + unwrap(requireNotNull(prefs.getString("credential", null))))
 
     fun transport() = client(requireNotNull(prefs.getString("pin", null)))
 

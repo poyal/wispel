@@ -152,15 +152,18 @@ void Control(HttpContext c, string id)
     if (d.Id != id && !store.IsCurrentReceiver(d.Id))
         throw new ApiError(403, "wrong_role");
 }
-app.MapPost("/v1/events", (HttpContext c, Notice e) =>
-    new { status = store.Accept(Current(c), e) }
-);
+app.MapPost("/v1/events", () => Results.StatusCode(426));
+app.MapPost("/v2/events", (HttpContext c, SealedNotice e) =>
+    new { status = store.AcceptSealed(Current(c), e) });
+app.MapGet("/v1/checks", (HttpContext c) => store.Checks(Current(c)));
+app.MapPost("/v1/checks", (HttpContext c, CheckRequest request) =>
+    new { eventId = store.StartCheck(Current(c), request.OccurredAt) });
 app.MapPost("/v1/ack", (HttpContext c, Acknowledgment a) =>
 {
     var d = Current(c);
     if (d.Role != "receive")
         throw new ApiError(403, "wrong_role");
-    store.Ack(d.Id, a.SourceId, a.EventId);
+    store.Ack(d.Id, a.SourceId, a.EventId, a.Outcome, a.Receipt);
     return Results.NoContent();
 });
 app.MapPut("/v1/apns", (HttpContext c, Token t) =>
@@ -240,7 +243,8 @@ namespace Wispel
         string? ListenAddress = null
     );
 
-    public record Acknowledgment(string SourceId, string EventId);
+    public record Acknowledgment(string SourceId, string EventId, string? Outcome = null, string? Receipt = null);
+    public record CheckRequest(long? OccurredAt);
 
     public record Token(string Value);
 

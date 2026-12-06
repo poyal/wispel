@@ -93,7 +93,15 @@ class Capture : NotificationListenerService() {
                         .toByteArray()
                 )
                 .toString()
-        Events.get(this).add(relay.id, kind, timestamp, eid)
+        val heading = message?.person?.name?.takeIf { it.isNotBlank() }
+            ?: extras.getCharSequence(Notification.EXTRA_TITLE)
+        val snippet = message?.text?.takeIf { it.isNotBlank() }
+            ?: extras.getCharSequence(Notification.EXTRA_TEXT)?.takeIf { it.isNotBlank() }
+            ?: extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
+        val preview = NoticePreview(heading, snippet)
+        val protectedPreview = if (preview.title.isEmpty() && preview.body.isEmpty()) null
+            else relay.wrap(json("previewTitle" to preview.title, "previewBody" to preview.body).toString())
+        Events.get(this).add(relay.id, kind, timestamp, eid, protectedPreview)
         DeliveryWorker.schedule(this)
     }
 }

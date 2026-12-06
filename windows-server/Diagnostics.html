@@ -7,7 +7,7 @@
 <section class="diagnostic-panel"><h2>최근 이벤트</h2><p>항목을 펼쳐 단계별 처리 시각을 확인하세요.</p><div id="events"></div></section>
 <section class="diagnostic-panel"><h2>등록 기기</h2><dl class="devices" id="devices"></dl></section></main>
 <script>
-const labels={call:'전화 알림',missedCall:'부재중 전화',sms:'새 문자',kakao:'카카오톡',slack:'Slack',mail:'메일플러그'};
+const labels={sealed:'암호화된 알림',call:'전화 알림',missedCall:'부재중 전화',sms:'새 문자',kakao:'카카오톡',slack:'Slack',mail:'메일플러그'};
 const statuses={queued:'발송 대기',sent:'본폰에 전송',ack:'본폰 수신 확인',apns:'APNs 접수',expired:'만료',cancelled:'취소'};
 const errorNames={ios_token_missing:'iOS 토큰 대기',apns_setup_required:'APNs 설정 필요',ios_token_invalid:'iOS 토큰 갱신 필요',apns_unavailable:'APNs 연결 실패'};
 const el=id=>document.getElementById(id);

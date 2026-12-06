@@ -75,12 +75,17 @@ class Reception : Service() {
                             object : WebSocketListener() {
                                 override fun onOpen(ws: WebSocket, response: Response) {
                                     state("연결됨")
+                                    relay.prefs.edit().putLong("lastConnected", System.currentTimeMillis()).apply()
                                     delay = 1
                                 }
 
                                 override fun onMessage(ws: WebSocket, text: String) {
                                     try {
                                         process(JSONObject(text))
+                                    } catch (e: java.security.GeneralSecurityException) {
+                                        state("암호화 키 확인 필요")
+                                    } catch (e: IllegalStateException) {
+                                        state("암호화 연결 확인 필요")
                                     } catch (e: Exception) {
                                         ws.cancel()
                                     }
@@ -128,8 +133,13 @@ class Reception : Service() {
         }
     }
 
-    private fun process(n: JSONObject) {
+    private fun process(envelope: JSONObject) {
         if (!running || relay.role != "receive") return
+        if (envelope.optString("target") != relay.id) return
+        val sealed = SealedDelivery(relay)
+        val serverProbe = envelope.isNull("box") && envelope.optString("route") == "probe"
+        if (!serverProbe && envelope.isNull("box")) return
+        val n = if (serverProbe) envelope else sealed.read(envelope)
         val kind = n.getString("kind")
         val source = n.getString("sourceId")
         val now = System.currentTimeMillis()
@@ -137,29 +147,26 @@ class Reception : Service() {
         require(Rules.labels.containsKey(kind))
         val prefs = relay.prefs
         val events = Events.get(this)
-        val allowed =
-            prefs.getLong("pause", 0) <= now &&
-                prefs.getBoolean("allow." + kind, true) &&
-                prefs.getBoolean("allow." + source + "." + kind, true)
-        val enabled = getSystemService(NotificationManager::class.java).areNotificationsEnabled()
-        val show = allowed && enabled && Rules.valid(at, now)
-        if (events.remember(relay.id, n, prefs.getBoolean("history", true), show)) {
-            if (show)
-                postNotice(
-                    n,
-                    events
-                        .tiles(relay.id)
-                        .firstOrNull { it.source == source && it.kind == kind }
-                        ?.count ?: 1,
-                    prefs.getBoolean("watch." + kind, true),
-                )
+        val route = n.optString("route")
+        if (route in routeLabels) {
+            val key = "seenRoute.$source.$kind"
+            val seen = prefs.getStringSet(key, emptySet()).orEmpty()
+            if (route !in seen) prefs.edit().putStringSet(key, seen + route).apply()
         }
+        val manager = getSystemService(NotificationManager::class.java)
+        val channel = noticeChannel(kind, at, now)
+        val outcome = prefs.deliveryOutcome(source, kind, route, at, java.time.Instant.ofEpochMilli(now)
+            .atZone(java.time.ZoneId.systemDefault()), manager.areNotificationsEnabled(),
+            manager.getNotificationChannel(channel)?.importance != NotificationManager.IMPORTANCE_NONE)
+        val history = prefs.getBoolean("history", true) && outcome != "route" && route != "probe"
+        val (pendingPost, receipt) = events.remember(relay.id, n, history, outcome)
+        if (pendingPost) postNotice(n, if (!history) 1 else events.postedCount(relay.id, source, kind),
+            prefs.getBoolean("watch.$kind", true), channel)
         events.done(relay.id, n)
-        relay.api(
-            "/v1/ack",
-            "POST",
-            json("sourceId" to source, "eventId" to n.getString("eventId")),
-        )
+        val ack = json("sourceId" to source, "eventId" to n.getString("eventId"))
+        if (serverProbe) ack.put("outcome",receipt)
+        else ack.put("receipt",sealed.receipt(n,receipt))
+        relay.api("/v1/ack", "POST", ack)
         prefs.edit().putLong("updated", now).apply()
     }
 
@@ -172,12 +179,16 @@ class Reception : Service() {
     }
 }
 
-internal fun Context.postNotice(n: JSONObject, count: Int, showOnWatch: Boolean) {
+private fun noticeChannel(kind: String, at: Long, now: Long) =
+    if (Rules.quiet(at, now)) "delayed" else "kind.$kind"
+
+internal fun Context.postNotice(n: JSONObject, count: Int, showOnWatch: Boolean, channelId: String? = null) {
     val kind = n.getString("kind")
     val at = n.getLong("occurredAt")
     val label = Rules.labels.getValue(kind)
-    val delayed = Rules.quiet(at, System.currentTimeMillis())
-    val channel = if (delayed) "delayed" else "kind." + kind
+    val channel = channelId ?: noticeChannel(kind, at, System.currentTimeMillis())
+    val delayed = channel == "delayed"
+    val probe = n.optString("route") == "probe"
     val manager = getSystemService(NotificationManager::class.java)
     manager.createNotificationChannel(
         NotificationChannel(
@@ -198,11 +209,19 @@ internal fun Context.postNotice(n: JSONObject, count: Int, showOnWatch: Boolean)
             Intent(this, Home::class.java),
             PendingIntent.FLAG_IMMUTABLE,
         )
+    val heading = n.optString("previewTitle")
+    val body = n.optString("previewBody")
+    val source = n.getString("sourceName") + if (count > 1) " · " + count + "건" else ""
     val notification =
         Notification.Builder(this, channel)
             .setSmallIcon(R.drawable.note)
-            .setContentTitle(label)
-            .setContentText(n.getString("sourceName") + if (count > 1) " · " + count + "건" else "")
+            .setContentTitle(if (probe) "위스펠 전달 점검" else if (heading.isEmpty()) label else "$label · $heading")
+            .setContentText(if (probe) "시험 알림이 도착했습니다" else body.ifEmpty { source })
+            .apply {
+                if (!probe && body.isNotEmpty()) {
+                    setStyle(Notification.BigTextStyle().bigText("$body\n\n$source"))
+                }
+            }
             .setShowWhen(true)
             .setWhen(at)
             .setContentIntent(open)
@@ -210,5 +229,5 @@ internal fun Context.postNotice(n: JSONObject, count: Int, showOnWatch: Boolean)
             .setLocalOnly(!showOnWatch)
             .setNumber(count)
             .build()
-    manager.notify(n.getString("sourceId") + "." + kind, 2, notification)
+    manager.notify(n.getString("sourceId") + "." + (if (probe) "probe" else kind), 2, notification)
 }
